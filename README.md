@@ -32,10 +32,11 @@ sudo apt-get install -y python3 python3-venv rsync
 sudo ./scripts/install.sh
 cd /opt/daikin/current
 sudo .venv/bin/python -m daikin.security
+sudo .venv/bin/python -m daikin.security --admin
 sudoedit /etc/daikin/monitor.env
 ```
 
-Paste the two generated web values into the protected environment file. Keep it owned by root with mode 0600. Use a unique dashboard password and protect the printed session key like a password. Rotate any credentials previously hardcoded in the legacy script.
+Paste the two standard web values and the generated administrator hash into the protected environment file. Choose a different password for each role. Keep it owned by root with mode 0600. Use a unique dashboard password and protect the printed session key like a password. Rotate any credentials previously hardcoded in the legacy script.
 
 Set these values for initial commissioning:
 
@@ -45,7 +46,8 @@ Set these values for initial commissioning:
 | `WEB_HOST` | `127.0.0.1` for a local HTTPS reverse proxy. |
 | `WEB_PORT` | `8080`. |
 | `WEB_SECURE_COOKIE` | `true` on production HTTPS. |
-| `WEB_PASSWORD_HASH`, `WEB_SECRET_KEY` | Outputs from the password utility. |
+| `WEB_PASSWORD_HASH`, `WEB_SECRET_KEY` | Outputs from the standard password utility. |
+| `WEB_ADMIN_PASSWORD_HASH` | Output from `python -m daikin.security --admin`. Leave unset to keep administrator login disabled. |
 | `SMTP_ENABLED`, `EXTERNAL_HEARTBEAT_ENABLED` | Start with `false`. |
 | `LOG_LEVEL` | `INFO` by default. |
 
@@ -74,7 +76,7 @@ After simulation commissioning, stop all units and set `DAIKIN_MODE=live` and `D
 
 ### Gmail and external monitoring
 
-Enable Google 2-Step Verification and generate an app password if account policy permits it. Set `SMTP_ENABLED=true`, `SMTP_USERNAME` to the Gmail address, `SMTP_PASSWORD` to the app password, and `EMAIL_TO` to a comma-separated recipient list. `EMAIL_FROM` defaults to the Gmail address. The health service uses Gmail port 587 with verified STARTTLS. Restart the units after editing the environment file and queue a test email in Settings. Verify delivery and the corresponding event. The queue is persistent and retries delivery with backoff. SMTP cannot guarantee exactly-once delivery after a crash or partial recipient failure.
+Enable Google 2-Step Verification and generate an app password if account policy permits it. Set `SMTP_ENABLED=true`, `SMTP_USERNAME` to the Gmail address, `SMTP_PASSWORD` to the app password, and `EMAIL_TO` to a comma-separated recipient list. `EMAIL_FROM` defaults to the Gmail address. The health service uses Gmail port 587 with verified STARTTLS. Restart the units after editing the environment file and queue a test email in Administration → Notifications. Verify delivery and the corresponding event. The queue is persistent and retries delivery with backoff. SMTP cannot guarantee exactly-once delivery after a crash or partial recipient failure.
 
 For Healthchecks.io, create a check with a grace period covering retry and notification delays. Put its private HTTPS ping URL in `EXTERNAL_HEARTBEAT_URL` and set `EXTERNAL_HEARTBEAT_ENABLED=true`. The health service uses the configured interval and appends `/fail` for degraded operation. Configure the external provider to notify on failure and missed check-ins. Local email and local journald cannot report a total outage while the Pi is offline.
 
@@ -116,7 +118,26 @@ sudo systemd-run --quiet --wait --collect --pipe -p User=daikin \
 
 To restore, stop all three services. Copy a known-good backup to `/var/lib/daikin/restore.sqlite` with owner `daikin:daikin` and mode 0600. Run the command above with `restore /var/lib/daikin/restore.sqlite` in place of the backup arguments. Restore validates integrity, saves a pre-restore copy and disarms automatic control. Start all units, verify the state and re-arm explicitly if needed. For a damaged disk, rebuild on fresh media, restore the protected environment file from secure storage, then restore the database from an off-device backup.
 
-Before upgrading take a manual backup. Rerun `sudo ./scripts/install.sh` from the new checkout. It prepares a new release directory and retains the previous release link. To roll back, stop the units, verify compatibility of the database with the previous release, restore the pre-upgrade backup if needed, then move the `current` link back to the previous release and reinstall its unit files:
+### Upgrade to the redesigned dashboard
+
+From a checkout containing the updated source, take an online backup and install the release:
+
+```sh
+sudo systemd-run --quiet --wait --collect --pipe -p User=daikin \
+  -p EnvironmentFile=/etc/daikin/monitor.env -p WorkingDirectory=/opt/daikin/current \
+  /opt/daikin/current/.venv/bin/python -m daikin.maintenance backup "/var/lib/daikin/pre-ui-upgrade-$(date +%Y%m%d-%H%M%S).sqlite"
+sudo ./scripts/install.sh
+sudo /opt/daikin/current/.venv/bin/python -m daikin.security --admin
+sudoedit /etc/daikin/monitor.env
+sudo systemctl restart daikin-web.service
+sudo systemctl is-active daikin-controller daikin-health daikin-web
+```
+
+Add only the generated `WEB_ADMIN_PASSWORD_HASH` line. Keep the existing `WEB_PASSWORD_HASH`, `WEB_SECRET_KEY`, device credentials and service settings. The household password still works at the usual dashboard address. Existing sessions expire when upgrading to the new signed format, so sign in again. The administrator signs in at `/admin/login` and uses `/admin` for advanced settings. Use a distinct administrator password. SMTP credentials and the external heartbeat URL stay in the protected environment file. Pausing automatic email in Administration holds pending email in the queue, while explicit test emails can still be sent.
+
+The installer preserves the existing database and retains the previous release link. Retry defaults and email delivery match the previous release. New preferences are stored separately from the existing settings so the previous release can still read its configuration.
+
+To roll back, stop the units, verify compatibility of the database with the previous release, restore the pre-upgrade backup if needed, then move the `current` link back to the previous release and reinstall its unit files:
 
 ```sh
 sudo systemctl stop daikin-{controller,health,web}.service

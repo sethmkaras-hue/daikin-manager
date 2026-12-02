@@ -1,26 +1,55 @@
 import os
+import shutil
 import sqlite3
 import time
 from collections import deque
 from contextlib import asynccontextmanager
+from datetime import datetime, time as midnight, timedelta
 from pathlib import Path
 from threading import Lock
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
-from .config import live, validate
-from .database import database, event, get, initialize, lock, put, settings
+from .config import RANGES, data_dir, live, validate
+from .database import database, event, get, initialize, lock, put, save_config, settings
 from .faults import queue
 from .security import COOKIE, MAX_AGE, authenticate, new_session, verify_password
 
-STATIC = Path(__file__).resolve().parent.parent / "static"
+ROOT = Path(__file__).resolve().parent.parent
+STATIC = ROOT / "static"
+TEMPLATES = ROOT / "templates"
+USER_FIELDS = ("enabled", "lower", "upper")
+WEB_STARTED = time.time()
+FAULT_MESSAGES = {
+    "authentication": "Thermostat connection requires attention.",
+    "communication": "Unable to connect to the thermostat.",
+    "api_stale": "Unable to connect to the thermostat.",
+    "thermostat": "Unable to connect to the thermostat.",
+    "response": "Unable to read the thermostat.",
+    "invalid_temperature": "Current temperature is unavailable.",
+    "stale_temperature": "Current temperature is unavailable.",
+    "command": "Unable to change the heat setting.",
+    "verification": "Unable to confirm that the heat was turned on or off.",
+    "controller_missing": "Automatic temperature protection is not responding.",
+    "unexpected_mode": "The thermostat is in an unexpected mode.",
+    "temperature_low": "The house is getting cold.",
+    "temperature_critical": "The house is very cold. Check the heat.",
+    "temperature_emergency": "The house is dangerously cold. Check the heat now.",
+    "temperature_high": "The house is warmer than expected.",
+    "failsafe": "Backup protection is keeping heat enabled.",
+    "email": "Alert emails could not be sent.",
+    "external_heartbeat": "Remote alerts may be unavailable.",
+}
 
 
 @asynccontextmanager
 async def lifespan(app):
     initialize()
+    with database(write=True) as db:
+        put(db, "web_starts", get(db, "web_starts", 0) + 1)
     yield
 
 
@@ -45,16 +74,45 @@ def database_error(request, error):
 
 
 @app.get("/")
+@app.get("/history")
+@app.get("/settings")
 def index(request: Request):
     try:
         authenticate(request)
     except HTTPException:
-        return FileResponse(STATIC / "login.html")
-    return FileResponse(STATIC / "index.html")
+        if request.url.path != "/":
+            return RedirectResponse("/", status_code=303)
+        return FileResponse(TEMPLATES / "login.html")
+    return FileResponse(TEMPLATES / "dashboard.html")
+
+
+@app.get("/admin/login")
+def administrator_login():
+    return FileResponse(TEMPLATES / "admin-login.html")
+
+
+@app.get("/admin")
+def administrator(request: Request):
+    try:
+        authenticate(request, admin=True)
+    except HTTPException as error:
+        if error.status_code == 401:
+            return RedirectResponse("/admin/login", status_code=303)
+        raise
+    return FileResponse(TEMPLATES / "admin.html")
 
 
 @app.post("/login")
-def login(request: Request, body: dict):
+def login(body: dict):
+    return login_as(body, "user")
+
+
+@app.post("/admin/login")
+def login_admin(body: dict):
+    return login_as(body, "admin")
+
+
+def login_as(body, role):
     now = time.monotonic()
     with attempt_lock:
         while attempts and attempts[0] <= now - 60:
@@ -63,10 +121,10 @@ def login(request: Request, body: dict):
             raise HTTPException(429, "Try again in one minute")
         attempts.append(now)
     password = body.get("password")
-    if not isinstance(password, str) or not verify_password(password):
+    if not isinstance(password, str) or not verify_password(password, role):
         raise HTTPException(401, "Invalid password")
     response = JSONResponse({"ok": True})
-    response.set_cookie(COOKIE, new_session(), max_age=MAX_AGE, httponly=True, samesite="strict",
+    response.set_cookie(COOKIE, new_session(role), max_age=MAX_AGE, httponly=True, samesite="strict",
                         secure=os.getenv("WEB_SECURE_COOKIE", "true").lower() != "false")
     return response
 
@@ -87,33 +145,57 @@ def status(request: Request):
         config = settings(db)
         sample = db.execute("SELECT * FROM samples ORDER BY ts DESC LIMIT 1").fetchone()
         faults = db.execute("SELECT * FROM faults WHERE resolved IS NULL ORDER BY severity DESC").fetchall()
-        stats = db.execute("SELECT min(indoor) minimum,max(indoor) maximum,avg(indoor) average "
-                           "FROM samples WHERE ts>=?", (now - 86400,)).fetchone()
-        rows = db.execute("SELECT ts,mode,equipment FROM samples WHERE ts>=? ORDER BY ts",
-                          (now - 86400,)).fetchall()
         heart = get(db, "controller_heartbeat")
         timestamp = get(db, "last_temperature")
-        latest = dict(sample) if sample else None
-        stale = timestamp is None or now - timestamp >= config["warn_after"] or not latest or latest["indoor"] is None
-        if latest and stale:
-            for key in ("indoor", "outdoor", "humidity", "outdoor_humidity", "mode"):
-                latest[key] = None
-            latest["equipment"] = "Unknown"
-        metrics = dict(stats) | {"heat_seconds": 0, "active_seconds": 0, "cycles": 0, "known_equipment": False}
-        for previous, following in zip(rows, rows[1:]):
-            seconds = following["ts"] - previous["ts"]
-            metrics["known_equipment"] |= previous["equipment"] != "Unknown"
-            if seconds <= config["warn_after"]:
-                metrics["heat_seconds"] += seconds if previous["mode"] == 1 else 0
-                metrics["active_seconds"] += seconds if previous["equipment"] == "Heating" else 0
-                metrics["cycles"] += int(previous["equipment"] != "Heating" and
-                                         following["equipment"] == "Heating" and previous["equipment"] != "Unknown")
-        return {"csrf": csrf, "settings": config, "simulation": not live(), "sample": latest,
-                "faults": [dict(fault) for fault in faults], "stats": metrics, "stale": stale,
-                "now": now, "last_api": get(db, "last_api"), "last_temperature": timestamp,
-                "failsafe": get(db, "failsafe", False), "controller_missing": heart is None or now - heart > 150,
-                "started": get(db, "controller_started"), "restarts": max(0, get(db, "starts", 0) - 1),
+        last_api = get(db, "last_api")
+        stale = (timestamp is None or now - timestamp >= config["warn_after"] or
+                 not sample or sample["indoor"] is None)
+        controller_missing = heart is None or now - heart > 150
+        warnings = {}
+        for fault in faults:
+            message = FAULT_MESSAGES.get(fault["code"], "The heating system needs attention.")
+            warnings[message] = max(fault["severity"], warnings.get(message, 0))
+        if controller_missing:
+            warnings.setdefault(FAULT_MESSAGES["controller_missing"], 2)
+        return {"csrf": csrf, "settings": select(config, USER_FIELDS), "property": config["property"],
+                "limits": select(RANGES, ("lower", "upper")), "simulation": not live(),
+                "temperature": None if stale else sample["indoor"],
+                "heating": None if stale or sample["equipment"] == "Unknown" else sample["equipment"] == "Heating",
+                "warnings": [{"message": message, "severity": severity} for message, severity in warnings.items()],
+                "connection_lost": last_api is None or now - last_api >= config["warn_after"],
                 "command_in_progress": control_busy()}
+
+
+def select(values, fields):
+    return {key: values[key] for key in fields}
+
+
+@app.get("/api/admin/status")
+def admin_status(request: Request):
+    csrf = authenticate(request, admin=True)
+    now = time.time()
+    with database() as db:
+        config = settings(db)
+        faults = [dict(row) for row in db.execute("SELECT * FROM faults WHERE resolved IS NULL ORDER BY severity DESC")]
+        services = {"Web": {"state": "Running", "started": WEB_STARTED,
+                            "restarts": max(0, get(db, "web_starts", 0) - 1)}}
+        for name in ("controller", "health"):
+            heartbeat = get(db, name + "_heartbeat")
+            services[name.title()] = {
+                "state": "Running" if heartbeat and now - heartbeat < 150 else "Unavailable",
+                "started": get(db, name + "_started"),
+                "restarts": max(0, get(db, name + "_starts", 0) - 1) if name == "health"
+                else max(0, get(db, "starts", 0) - 1),
+            }
+        disk = shutil.disk_usage(data_dir())
+        backups = sorted((data_dir() / "backups").glob("????-??-??.sqlite"))
+        return {"csrf": csrf, "settings": config, "limits": RANGES, "faults": faults, "now": now,
+                "services": services, "last_api": get(db, "last_api"), "last_email": get(db, "last_email"),
+                "database": {"state": "Readable", "free": disk.free, "total": disk.total,
+                             "latest_backup": backups[-1].stem if backups else None, "backups": len(backups)},
+                "email_configured": os.getenv("SMTP_ENABLED", "").lower() == "true",
+                "heartbeat_configured": os.getenv("EXTERNAL_HEARTBEAT_ENABLED", "").lower() == "true",
+                "last_heartbeat": get(db, "last_external_heartbeat")}
 
 
 def control_busy():
@@ -127,21 +209,35 @@ def control_busy():
 @app.put("/api/settings")
 def update(request: Request, body: dict):
     authenticate(request, mutation=True)
+    return save_settings(body, USER_FIELDS)
+
+
+@app.put("/api/admin/settings")
+def admin_update(request: Request, body: dict):
+    authenticate(request, mutation=True, admin=True)
+    return save_settings(body)
+
+
+def save_settings(body, fields=None):
     if set(body) != {"settings", "expected", "confirm_disable"}:
         raise HTTPException(422, "Missing settings or revision")
     try:
         if not isinstance(body["settings"], dict):
             raise ValueError("Invalid settings")
-        config = validate(body["settings"])
+        proposed = body["settings"]
+        if fields is not None and (not proposed or set(proposed).difference(fields)):
+            raise HTTPException(403, "You can only change the temperatures and away protection")
         with lock("control"), database(write=True) as db:
             old = settings(db)
-            if old != body["expected"]:
-                raise HTTPException(409, "Settings changed; reload before saving")
+            baseline = old if fields is None else select(old, proposed)
+            if baseline != body["expected"]:
+                raise HTTPException(409, "These settings changed elsewhere. Review the current settings and try again.")
+            config = validate(proposed if fields is None else old | proposed)
             if old["enabled"] and not config["enabled"] and body["confirm_disable"] is not True:
                 raise HTTPException(422, "Confirm that the thermostat will remain in its current mode")
             changes = {key: config[key] for key in config if config[key] != old[key]}
             if changes:
-                put(db, "settings", config)
+                save_config(db, config)
                 event(db, "configuration", "Settings changed", changes)
             if config["enabled"] != old["enabled"]:
                 queue(db, "Automatic control enabled" if config["enabled"] else "Automatic control disabled")
@@ -151,12 +247,13 @@ def update(request: Request, body: dict):
         raise HTTPException(409, "Thermostat command or settings update in progress. Try again.")
     except ValueError as error:
         raise HTTPException(422, str(error))
-    return config
+    return config if fields is None else select(config, fields)
 
 
+@app.post("/api/admin/test-email")
 @app.post("/api/test-email")
 def test_email(request: Request):
-    authenticate(request, mutation=True)
+    authenticate(request, mutation=True, admin=True)
     from .notifications import enabled
     if not enabled():
         raise HTTPException(409, "SMTP delivery is disabled")
@@ -166,10 +263,16 @@ def test_email(request: Request):
 
 
 @app.get("/api/history")
-def history(request: Request, start: float, end: float):
+def history(request: Request, start: float, end: float, zone: str = "UTC"):
     authenticate(request)
     if not (0 <= start < end <= time.time() + 86400 and end - start <= 3650 * 86400):
         raise HTTPException(422, "Invalid history range")
+    try:
+        if len(zone) > 128:
+            raise ValueError("Time zone is too long")
+        tz = ZoneInfo(zone)
+    except (ZoneInfoNotFoundError, ValueError):
+        raise HTTPException(422, "Unrecognized time zone") from None
     width = max(1, int((end - start) / 600))
     with database() as db:
         gap_limit = settings(db)["poll"] * 2.5
@@ -184,12 +287,28 @@ def history(request: Request, start: float, end: float):
                count(indoor) valid, count(*) total, max(coalesce(gap,0)) largest_gap
             FROM ordered GROUP BY bucket ORDER BY bucket
             """, (start, end, start, width)).fetchall()
-    return {"gap_limit": gap_limit, "points": [dict(row) for row in points]}
+        last_day = datetime.fromtimestamp(end, tz).date()
+        day = max(datetime.fromtimestamp(start, tz).date(), last_day - timedelta(days=365))
+        daily = []
+        while day <= last_day:
+            next_day = day + timedelta(days=1)
+            left = datetime.combine(day, midnight.min, tz).timestamp()
+            right = datetime.combine(next_day, midnight.min, tz).timestamp()
+            row = db.execute(
+                "SELECT min(indoor) minimum,max(indoor) maximum,avg(indoor) average "
+                "FROM samples WHERE ts>=? AND ts<? AND ts<=?",
+                (max(start, left), right, end),
+            ).fetchone()
+            if row["minimum"] is not None:
+                daily.append({"day": day.isoformat(), **dict(row)})
+            day = next_day
+    return {"gap_limit": gap_limit, "points": [dict(row) for row in points], "daily": daily[::-1]}
 
 
+@app.get("/api/admin/events")
 @app.get("/api/events")
 def events(request: Request, category: str = "", before: int = 2**63 - 1):
-    authenticate(request)
+    authenticate(request, admin=True)
     with database() as db:
         rows = db.execute("SELECT * FROM events WHERE id<? AND (?='' OR category=?) ORDER BY id DESC LIMIT 100",
                           (before, category, category)).fetchall()

@@ -52,7 +52,8 @@ def send_pending():
     with database() as db:
         pending = db.execute(
             """SELECT * FROM queue WHERE sent IS NULL AND due<=?
-               ORDER BY priority DESC,due,id LIMIT 3""", (time.time(),)).fetchall()
+                 AND (? OR subject='Daikin dashboard test email')
+               ORDER BY priority DESC,due,id LIMIT 3""", (time.time(), settings(db)["email_alerts"])).fetchall()
     for item in pending:
         if stop.is_set():
             break
@@ -91,6 +92,7 @@ def external_heartbeat(healthy):
             observe(db, "external_heartbeat", WARNING, "External heartbeat delivery failed")
         else:
             resolve(db, "external_heartbeat")
+            put(db, "last_external_heartbeat", time.time())
 
 
 def maintain(config):
@@ -113,6 +115,9 @@ def run():
     initialize()
     next_heartbeat = next_maintenance = 0
     with lock("health"):
+        with database(write=True) as db:
+            put(db, "health_started", time.time())
+            put(db, "health_starts", get(db, "health_starts", 0) + 1)
         while not stop.is_set():
             try:
                 healthy, config = inspect()

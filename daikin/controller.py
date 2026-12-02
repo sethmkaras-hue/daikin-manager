@@ -5,7 +5,7 @@ import time
 import uuid
 
 from .api import HEAT, OFF, Client, Fault
-from .config import live
+from .config import DEFAULTS, live
 from .control_logic import decide
 from .database import database, event, get, initialize, lock, put, settings
 from .faults import CRITICAL, WARNING, observe, queue, resolve, temperature_alarms
@@ -33,12 +33,15 @@ class Controller:
         self.good = 0
         self.failsafe = False
         self.database_failed = False
+        self.retry_initial = DEFAULTS["retry_initial"]
+        self.retry_max = DEFAULTS["retry_max"]
 
     def cycle(self):
         with database() as db:
             config = settings(db)
             self.failsafe = get(db, "failsafe", False)
             discovered = get(db, "discovered_device")
+        self.retry_initial, self.retry_max = config["retry_initial"], config["retry_max"]
         self.client.timeout = config["timeout"]
         if not self.client.device_id:
             self.client.device_id = discovered or self.client.discover()
@@ -214,17 +217,18 @@ def run():
             if unclean:
                 queue(db, "Unexpected controller restart", WARNING)
         notify("READY=1")
-        retry = 5
+        retry = None
         try:
             while not stop.is_set():
                 start = time.monotonic()
                 progress()
                 try:
                     delay = controller.cycle()
-                    retry = 5
+                    retry = None
                 except Fault as error:
                     logging.warning("%s", error)
-                    delay, retry = retry, min(retry * 2, 60)
+                    delay = controller.retry_initial if retry is None else min(retry, controller.retry_max)
+                    retry = min(delay * 2, controller.retry_max)
                     try:
                         with database(write=True) as db:
                             config = settings(db)
@@ -237,7 +241,8 @@ def run():
                     controller.database_failed = True
                     logging.critical("Database or settings operation failed")
                     controller.database_emergency()
-                    delay, retry = retry, min(retry * 2, 60)
+                    delay = controller.retry_initial if retry is None else min(retry, controller.retry_max)
+                    retry = min(delay * 2, controller.retry_max)
                 try:
                     with database(write=True) as db:
                         put(db, "controller_heartbeat", time.time())

@@ -5,7 +5,7 @@ import sqlite3
 import time
 from contextlib import contextmanager
 
-from .config import DEFAULTS, data_dir, validate
+from .config import ADVANCED_DEFAULTS, DEFAULTS, data_dir, validate
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS state(key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -66,7 +66,12 @@ def put(db, key, value):
 
 
 def settings(db):
-    return validate(DEFAULTS | get(db, "settings", {}))
+    return validate(DEFAULTS | get(db, "settings", {}) | get(db, "advanced_preferences", {}))
+
+
+def save_config(db, config):
+    put(db, "settings", {key: value for key, value in config.items() if key not in ADVANCED_DEFAULTS})
+    put(db, "advanced_preferences", {key: config[key] for key in ADVANCED_DEFAULTS})
 
 
 def event(db, category, message, details=None):

@@ -201,18 +201,18 @@ def test_auth_settings_and_command_lock(monkeypatch):
         result = web.get("/api/status").json()
         assert "test-secret" not in str(result)
         assert result["simulation"] is True
-        body = {"settings": DEFAULTS | {"enabled": True}, "expected": DEFAULTS, "confirm_disable": False}
+        original = result["settings"]
+        body = {"settings": {"enabled": True}, "expected": {"enabled": False}, "confirm_disable": False}
         assert web.put("/api/settings", json=body).status_code == 403
         headers = {"X-CSRF-Token": result["csrf"]}
         with lock("control"):
             assert web.put("/api/settings", json=body, headers=headers).status_code == 409
         assert web.put("/api/settings", json=body, headers=headers).status_code == 200
-        body = {"settings": DEFAULTS, "expected": body["settings"], "confirm_disable": False}
+        body = {"settings": {"enabled": False}, "expected": {"enabled": True}, "confirm_disable": False}
         assert web.put("/api/settings", json=body, headers=headers).status_code == 422
+        bad = {"settings": {"lower": 52}, "expected": {"lower": original["lower"]}, "confirm_disable": False}
+        assert web.put("/api/settings", json=bad, headers=headers).status_code == 422
         body["confirm_disable"] = True
-        body["settings"] = DEFAULTS | {"lower": 52}
-        assert web.put("/api/settings", json=body, headers=headers).status_code == 422
-        body["settings"] = DEFAULTS
         assert web.put("/api/settings", json=body, headers=headers).status_code == 200
 
 

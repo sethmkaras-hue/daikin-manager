@@ -1,3 +1,4 @@
+import argparse
 import getpass
 import hashlib
 import hmac
@@ -18,8 +19,14 @@ def password_hash(password, salt=None):
     return f"{salt}:{value.hex()}"
 
 
-def verify_password(password):
-    expected = os.getenv("WEB_PASSWORD_HASH", "")
+def role_hash(role):
+    return os.getenv("WEB_ADMIN_PASSWORD_HASH" if role == "admin" else "WEB_PASSWORD_HASH", "")
+
+
+def verify_password(password, role="user"):
+    expected = role_hash(role)
+    if role == "admin" and verify_password(password):
+        return False
     if not expected or len(password) > 256:
         return False
     try:
@@ -35,20 +42,24 @@ def sign(value):
     return hmac.new(key.encode(), value.encode(), hashlib.sha256).hexdigest()
 
 
-def new_session():
-    content = f"{int(time.time()) + MAX_AGE}.{secrets.token_urlsafe(32)}"
-    return f"{content}.{sign(content)}"
+def new_session(role):
+    content = f"{int(time.time()) + MAX_AGE}.{secrets.token_urlsafe(32)}.{role}"
+    return f"{content}.{sign(content + ':' + role_hash(role))}"
 
 
-def authenticate(request, *, mutation=False):
+def authenticate(request, *, mutation=False, admin=False):
     supplied = request.cookies.get(COOKIE, "")
     try:
-        expiry, csrf, signature = supplied.split(".")
-        valid = time.time() < int(expiry) and hmac.compare_digest(signature, sign(f"{expiry}.{csrf}"))
+        expiry, csrf, role, signature = supplied.split(".")
+        material = f"{expiry}.{csrf}.{role}:" + role_hash(role)
+        valid = (role in ("user", "admin") and bool(role_hash(role)) and
+                 time.time() < int(expiry) and hmac.compare_digest(signature, sign(material)))
     except (ValueError, UnicodeError):
         valid = False
     if not valid:
         raise HTTPException(401, "Please sign in")
+    if admin and role != "admin":
+        raise HTTPException(403, "Administrator access is required")
     if mutation:
         header = request.headers.get("x-csrf-token", "")
         if not header.isascii() or not hmac.compare_digest(header, csrf):
@@ -57,8 +68,12 @@ def authenticate(request, *, mutation=False):
 
 
 if __name__ == "__main__":
-    password = getpass.getpass("Dashboard password: ")
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--admin", action="store_true", help="Generate only the administrator password hash")
+    args = parser.parse_args()
+    password = getpass.getpass("Administrator password: " if args.admin else "Dashboard password: ")
     if len(password) < 12 or password != getpass.getpass("Confirm password: "):
         raise SystemExit("Use matching passwords of at least 12 characters")
-    print("WEB_PASSWORD_HASH=" + password_hash(password))
-    print("WEB_SECRET_KEY=" + secrets.token_urlsafe(48))
+    print(("WEB_ADMIN_PASSWORD_HASH=" if args.admin else "WEB_PASSWORD_HASH=") + password_hash(password))
+    if not args.admin:
+        print("WEB_SECRET_KEY=" + secrets.token_urlsafe(48))
