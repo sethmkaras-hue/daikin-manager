@@ -1,0 +1,34 @@
+[Unit]
+Description=Daikin monitor health
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=daikin
+Group=daikin
+WorkingDirectory=/opt/daikin/current
+EnvironmentFile=/etc/daikin/monitor.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/daikin/current/.venv/bin/python -m daikin.health
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=45s
+StateDirectory=daikin
+StateDirectoryMode=0750
+UMask=0027
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target
