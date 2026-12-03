@@ -1,3 +1,4 @@
+import json
 import os
 import shutil
 import sqlite3
@@ -5,12 +6,13 @@ import time
 from collections import deque
 from contextlib import asynccontextmanager
 from datetime import datetime, time as midnight, timedelta
-from pathlib import Path
 from threading import Lock
+from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
+from starlette.concurrency import run_in_threadpool
 from fastapi.staticfiles import StaticFiles
 
 from .config import RANGES, data_dir, live, validate
@@ -18,9 +20,8 @@ from .database import database, event, get, initialize, lock, put, save_config, 
 from .faults import queue
 from .security import COOKIE, REMEMBER_AGE, SESSION_AGE, authenticate, load_session_secret, new_session, verify_credentials
 
-ROOT = Path(__file__).resolve().parent.parent
-STATIC = ROOT / "static"
-TEMPLATES = ROOT / "templates"
+from .web_assets import STATIC, TEMPLATES, login_html
+
 USER_FIELDS = ("enabled", "lower", "upper")
 WEB_STARTED = time.time()
 FAULT_MESSAGES = {
@@ -83,7 +84,7 @@ def index(request: Request):
     except HTTPException:
         if request.url.path != "/":
             return RedirectResponse("/", status_code=303)
-        return FileResponse(TEMPLATES / "login.html")
+        return HTMLResponse(login_html())
     return FileResponse(TEMPLATES / "dashboard.html")
 
 
@@ -99,10 +100,39 @@ def administrator(request: Request):
 
 
 @app.post("/login")
-def login(request: Request, body: dict):
-    remember = body.get("remember", True)
-    if type(remember) is not bool:
-        raise HTTPException(422, "Choose whether to stay logged in")
+async def login(request: Request):
+    form = request.headers.get("content-type", "").split(";", 1)[0] == "application/x-www-form-urlencoded"
+    try:
+        origin = request.headers.get("origin")
+        if origin and urlsplit(origin)[:2] != urlsplit(str(request.url))[:2]:
+            raise HTTPException(403, "Open Daikin Manager directly and try again.")
+        raw = bytearray()
+        async for chunk in request.stream():
+            if len(raw) + len(chunk) > 8192:
+                raise HTTPException(413, "Login request is too large.")
+            raw.extend(chunk)
+        if form:
+            fields = parse_qs(raw.decode("utf-8"), max_num_fields=8, keep_blank_values=True)
+            body = {key: values[0] for key, values in fields.items() if len(values) == 1}
+            body["remember"] = body.get("remember") == "on"
+        else:
+            body = json.loads(raw)
+        if not isinstance(body, dict) or type(body.get("remember", True)) is not bool:
+            raise ValueError
+        return await run_in_threadpool(login_response, request, body, form)
+    except ValueError:
+        error = HTTPException(400, "Enter your username and password.")
+    except HTTPException as exc:
+        error = exc
+    if form:
+        return HTMLResponse(login_html(error.detail), status_code=error.status_code)
+    raise error
+
+
+def login_response(request, body, form):
+    secure = secure_cookie(request)
+    if secure and request.url.scheme != "https":
+        raise HTTPException(400, "This dashboard requires HTTPS. Use its HTTPS address to log in.")
     with attempt_lock:
         now = time.monotonic()
         while attempts and attempts[0] <= now - 60:
@@ -113,22 +143,23 @@ def login(request: Request, body: dict):
         if role is None:
             attempts.append(now)
             raise HTTPException(401, "Incorrect username or password.")
+    remember = body.get("remember", True)
     age = REMEMBER_AGE if remember else SESSION_AGE
-    response = JSONResponse({"ok": True})
+    response = RedirectResponse("/", status_code=303) if form else JSONResponse({"ok": True})
     response.set_cookie(COOKIE, new_session(request, role, age), max_age=age if remember else None,
-                        httponly=True, samesite="strict", secure=secure_cookie())
+                        httponly=True, samesite="strict", secure=secure)
     return response
 
 
-def secure_cookie():
-    return os.getenv("WEB_SECURE_COOKIE", "true").lower() != "false"
+def secure_cookie(request):
+    return request.url.scheme == "https" or os.getenv("WEB_SECURE_COOKIE", "").strip().lower() == "true"
 
 
 @app.post("/api/logout")
 def logout(request: Request):
     authenticate(request, mutation=True)
     response = JSONResponse({"ok": True})
-    response.delete_cookie(COOKIE, httponly=True, samesite="strict", secure=secure_cookie())
+    response.delete_cookie(COOKIE, httponly=True, samesite="strict", secure=secure_cookie(request))
     return response
 
 

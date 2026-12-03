@@ -172,3 +172,94 @@ def test_remembered_session_survives_restart_with_private_key(monkeypatch, tmp_p
         client.cookies.set(COOKIE, session)
         assert client.get("/api/admin/status").status_code == 200
     assert path.read_bytes() == original_key
+
+
+def test_login_page_renders_native_form_and_versioned_assets(web):
+    from html.parser import HTMLParser
+
+    class LoginForm(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.form = {}
+            self.inputs = {}
+            self.assets = []
+
+        def handle_starttag(self, tag, attrs):
+            attrs = dict(attrs)
+            if tag == "form":
+                self.form = attrs
+            elif tag == "input":
+                self.inputs[attrs["name"]] = attrs
+            elif tag in ("link", "script"):
+                self.assets.append(attrs.get("href") or attrs["src"])
+
+    response = web.get("/")
+    assert response.headers["cache-control"] == "no-store"
+    page = LoginForm()
+    page.feed(response.text)
+    assert page.form["action"] == "/login"
+    assert page.form["method"] == "post"
+    assert page.inputs["username"]["autocomplete"] == "username"
+    assert page.inputs["password"]["type"] == "password"
+    assert "checked" in page.inputs["remember"]
+    assert len(page.assets) == 2
+    for path in page.assets:
+        assert "?v=" in path
+        assert web.get(path).status_code == 200
+
+
+@pytest.mark.parametrize("username,admin_status", [("jkaras", 403), ("admin", 200)])
+def test_native_login_and_navigation(web, username, admin_status):
+    response = web.post("/login", data={"username": username, "password": username, "remember": "on"},
+                        headers={"Origin": "https://testserver"}, follow_redirects=False)
+    assert response.status_code == 303
+    assert response.headers["location"] == "/"
+    for path in ("/", "/history", "/settings", "/"):
+        page = web.get(path, follow_redirects=False)
+        assert page.status_code == 200
+        assert 'id="logout"' in page.text
+    assert web.get("/admin").status_code == admin_status
+    assert web.get("/api/admin/status").status_code == admin_status
+
+
+@pytest.mark.parametrize("credentials", [{"username": "jkaras", "password": "wrong"},
+                                         {"username": "unknown", "password": "jkaras"},
+                                         {"password": "admin"}])
+def test_native_login_rejects_invalid_and_password_only_credentials(web, credentials):
+    response = web.post("/login", data=credentials, follow_redirects=False)
+    assert response.status_code == 401
+    assert "Incorrect username or password." in response.text
+    assert "set-cookie" not in response.headers
+    assert web.get("/api/status").status_code == 401
+
+
+def test_legacy_cookie_is_ignored_and_replaced(web):
+    sign_in(web, admin=True)
+    current = web.cookies.get(COOKIE)
+    web.cookies.clear()
+    web.cookies.set("daikin_session", current)
+    assert web.get("/api/admin/status").status_code == 401
+    assert 'name="username"' in web.get("/").text
+    sign_in(web)
+    assert web.get("/api/admin/status").status_code == 403
+
+
+@pytest.mark.parametrize("setting", ["", "false"])
+def test_http_login_cookie_is_usable(web, monkeypatch, setting):
+    monkeypatch.setenv("WEB_SECURE_COOKIE", setting)
+    with TestClient(app, base_url="http://testserver") as client:
+        response = client.post("/login", data={"username": "jkaras", "password": "jkaras"},
+                               follow_redirects=False)
+        assert response.status_code == 303
+        assert "Secure" not in response.headers["set-cookie"]
+        assert client.get("/api/status").status_code == 200
+        assert client.get("/history", follow_redirects=False).status_code == 200
+
+
+def test_https_only_configuration_reports_http_login_error(web, monkeypatch):
+    monkeypatch.setenv("WEB_SECURE_COOKIE", "true")
+    with TestClient(app, base_url="http://testserver") as client:
+        response = client.post("/login", data={"username": "jkaras", "password": "jkaras"})
+        assert response.status_code == 400
+        assert "Use its HTTPS address to log in." in response.text
+        assert "set-cookie" not in response.headers

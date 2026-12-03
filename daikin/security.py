@@ -9,7 +9,7 @@ from fastapi import HTTPException
 
 from .config import data_dir
 
-COOKIE = "daikin_session"
+COOKIE = "daikin_session_v2"
 SESSION_AGE = 8 * 3600
 REMEMBER_AGE = 30 * 86400
 

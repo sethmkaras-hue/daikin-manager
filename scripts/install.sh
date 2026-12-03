@@ -21,9 +21,13 @@ rsync -a --exclude=.git --exclude=.venv --exclude=__pycache__ --exclude=.pytest_
 chmod 0755 "$release"
 python3 -m venv "$release/.venv"
 "$release/.venv/bin/python" -m pip install --disable-pip-version-check --no-input -r "$release/requirements.txt"
-systemd-run --quiet --wait --collect --pipe -p User=daikin -p Group=daikin \
-  -p UMask=0027 -p EnvironmentFile=/etc/daikin/monitor.env -p WorkingDirectory="$release" \
-  "$release/.venv/bin/python" -m daikin.database
+run_in_release() {
+  systemd-run --quiet --wait --collect --pipe -p User=daikin -p Group=daikin \
+    -p UMask=0027 -p EnvironmentFile=/etc/daikin/monitor.env -p WorkingDirectory="$release" \
+    "$release/.venv/bin/python" -m "$@"
+}
+run_in_release daikin.database
+run_in_release daikin.configure
 units=(daikin-controller.service daikin-health.service daikin-web.service)
 previous=$(readlink /opt/daikin/current || true)
 if [[ -n $previous ]]; then ln -sfn "$previous" /opt/daikin/previous; fi
@@ -34,11 +38,7 @@ for unit in "${units[@]}"; do
 done
 systemctl daemon-reload
 systemctl enable "${units[@]}"
-if systemd-run --quiet --wait --collect --pipe -p User=daikin \
-  -p EnvironmentFile=/etc/daikin/monitor.env -p WorkingDirectory="$release" \
-  "$release/.venv/bin/python" -m daikin.configure; then
-  systemctl restart "${units[@]}"
-  systemctl --no-pager is-active "${units[@]}"
-else
-  echo 'Installed. Complete /etc/daikin/monitor.env and start the services manually.'
-fi
+systemctl restart "${units[@]}"
+systemctl --no-pager is-active "${units[@]}"
+run_in_release daikin.configure --verify-running
+echo 'Verified the running Daikin Manager login page.'
