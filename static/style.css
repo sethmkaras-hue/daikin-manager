@@ -157,3 +157,10 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 @media (prefers-reduced-motion: reduce) {
   .switch::before { transition: none; }
 }
+.password-row { display: flex; gap: .5rem; align-items: center; margin: .35rem 0 1rem; }
+.login .password-row input { margin: 0; min-width: 0; }
+.password-row button { flex: 0 0 auto; padding-inline: .65rem; }
+.login .remember { min-height: 44px; display: flex; align-items: center; gap: .65rem; cursor: pointer; }
+.login button[type=submit] { width: 100%; margin-top: .6rem; }
+.navigation:has(#admin-navigation) { width: min(100%, 34rem); }
+.navigation a { padding-inline: .25rem; }

@@ -27,7 +27,7 @@ async function api(path, method = "GET", body) {
     method, headers: {"Content-Type": "application/json", "X-CSRF-Token": latest?.csrf || ""},
     body: body === undefined ? undefined : JSON.stringify(body)
   });
-  if (response.status === 401 || response.status === 403 && method === "GET") location.assign("/admin/login");
+  if (response.status === 401 || response.status === 403 && method === "GET") location.assign("/");
   const data = await response.json();
   if (!response.ok) throw Error(typeof data.detail === "string" ? data.detail : "Request failed");
   return data;

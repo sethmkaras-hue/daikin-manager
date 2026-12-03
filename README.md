@@ -30,13 +30,12 @@ Use a current Raspberry Pi OS with systemd, Python 3.11 or newer, working time s
 sudo apt-get update
 sudo apt-get install -y python3 python3-venv rsync
 sudo ./scripts/install.sh
-cd /opt/daikin/current
-sudo .venv/bin/python -m daikin.security
-sudo .venv/bin/python -m daikin.security --admin
 sudoedit /etc/daikin/monitor.env
 ```
 
-Paste the two standard web values and the generated administrator hash into the protected environment file. Choose a different password for each role. Keep it owned by root with mode 0600. Use a unique dashboard password and protect the printed session key like a password. Rotate any credentials previously hardcoded in the legacy script.
+Log in at the dashboard URL with `jkaras` / `jkaras` for household access or `admin` / `admin` for the Administration link. Both accounts use the same form. Remember Me stays checked by default and keeps the login for up to 30 days. Clear it for a browser-session cookie with an eight-hour server-side limit.
+
+These fixed credentials are publicly known. Keep the dashboard accessible only to trusted devices on your LAN or tailnet. Keep the service environment file owned by root with mode 0600 and keep HTTPS enabled.
 
 Set these values for initial commissioning:
 
@@ -46,8 +45,6 @@ Set these values for initial commissioning:
 | `WEB_HOST` | `127.0.0.1` for a local HTTPS reverse proxy. |
 | `WEB_PORT` | `8080`. |
 | `WEB_SECURE_COOKIE` | `true` on production HTTPS. |
-| `WEB_PASSWORD_HASH`, `WEB_SECRET_KEY` | Outputs from the standard password utility. |
-| `WEB_ADMIN_PASSWORD_HASH` | Output from `python -m daikin.security --admin`. Leave unset to keep administrator login disabled. |
 | `SMTP_ENABLED`, `EXTERNAL_HEARTBEAT_ENABLED` | Start with `false`. |
 | `LOG_LEVEL` | `INFO` by default. |
 
@@ -90,10 +87,9 @@ Where supported, verify `/dev/watchdog0` and consult the Raspberry Pi OS documen
 python3 -m venv .venv
 .venv/bin/pip install -r requirements-dev.txt
 .venv/bin/python -m pytest -q
-.venv/bin/python -m daikin.security
 ```
 
-Export the generated `WEB_PASSWORD_HASH` and `WEB_SECRET_KEY` for the dev processes. In each terminal set `DAIKIN_MODE=simulation`, `DAIKIN_DATA_DIR=/tmp/daikin-dev`, and `WEB_SECURE_COOKIE=false` for loopback HTTP only. Run one service per terminal:
+In each terminal set `DAIKIN_MODE=simulation`, `DAIKIN_DATA_DIR=/tmp/daikin-dev`, and `WEB_SECURE_COOKIE=false` for loopback HTTP only. Run one service per terminal:
 
 ```sh
 .venv/bin/python -m daikin.controller
@@ -127,13 +123,10 @@ sudo systemd-run --quiet --wait --collect --pipe -p User=daikin \
   -p EnvironmentFile=/etc/daikin/monitor.env -p WorkingDirectory=/opt/daikin/current \
   /opt/daikin/current/.venv/bin/python -m daikin.maintenance backup "/var/lib/daikin/pre-ui-upgrade-$(date +%Y%m%d-%H%M%S).sqlite"
 sudo ./scripts/install.sh
-sudo /opt/daikin/current/.venv/bin/python -m daikin.security --admin
-sudoedit /etc/daikin/monitor.env
-sudo systemctl restart daikin-web.service
 sudo systemctl is-active daikin-controller daikin-health daikin-web
 ```
 
-Add only the generated `WEB_ADMIN_PASSWORD_HASH` line. Keep the existing `WEB_PASSWORD_HASH`, `WEB_SECRET_KEY`, device credentials and service settings. The household password still works at the usual dashboard address. Existing sessions expire when upgrading to the new signed format, so sign in again. The administrator signs in at `/admin/login` and uses `/admin` for advanced settings. Use a distinct administrator password. SMTP credentials and the external heartbeat URL stay in the protected environment file. Pausing automatic email in Administration holds pending email in the queue, while explicit test emails can still be sent.
+The upgrade automatically enables both built-in accounts and creates a private session signing key in the active data directory (`/var/lib/daikin/{simulation,live}/web-session.key` by default). Keep that file private. Subsequent installations reuse it. Existing sessions require a new login. The installer leaves the environment file intact for rollback. The new version ignores the legacy `WEB_PASSWORD_HASH`, `WEB_ADMIN_PASSWORD_HASH`, and `WEB_SECRET_KEY` values, so no authentication edits are needed. Device credentials, SMTP settings, and the external heartbeat URL still come from the environment file.
 
 The installer preserves the existing database and retains the previous release link. Retry defaults and email delivery match the previous release. New preferences are stored separately from the existing settings so the previous release can still read its configuration.
 

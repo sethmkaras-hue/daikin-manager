@@ -16,7 +16,7 @@ from fastapi.staticfiles import StaticFiles
 from .config import RANGES, data_dir, live, validate
 from .database import database, event, get, initialize, lock, put, save_config, settings
 from .faults import queue
-from .security import COOKIE, MAX_AGE, authenticate, new_session, verify_password
+from .security import COOKIE, REMEMBER_AGE, SESSION_AGE, authenticate, load_session_secret, new_session, verify_credentials
 
 ROOT = Path(__file__).resolve().parent.parent
 STATIC = ROOT / "static"
@@ -48,6 +48,7 @@ FAULT_MESSAGES = {
 @asynccontextmanager
 async def lifespan(app):
     initialize()
+    app.state.session_secret = load_session_secret()
     with database(write=True) as db:
         put(db, "web_starts", get(db, "web_starts", 0) + 1)
     yield
@@ -64,7 +65,7 @@ async def headers(request, call_next):
     response = await call_next(request)
     response.headers["Cache-Control"] = "no-store"
     response.headers["X-Content-Type-Options"] = "nosniff"
-    response.headers["Content-Security-Policy"] = "default-src 'self'; frame-ancestors 'none'; base-uri 'none'"
+    response.headers["Content-Security-Policy"] = "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
     return response
 
 
@@ -86,54 +87,48 @@ def index(request: Request):
     return FileResponse(TEMPLATES / "dashboard.html")
 
 
-@app.get("/admin/login")
-def administrator_login():
-    return FileResponse(TEMPLATES / "admin-login.html")
-
-
 @app.get("/admin")
 def administrator(request: Request):
     try:
         authenticate(request, admin=True)
     except HTTPException as error:
         if error.status_code == 401:
-            return RedirectResponse("/admin/login", status_code=303)
+            return RedirectResponse("/", status_code=303)
         raise
     return FileResponse(TEMPLATES / "admin.html")
 
 
 @app.post("/login")
-def login(body: dict):
-    return login_as(body, "user")
-
-
-@app.post("/admin/login")
-def login_admin(body: dict):
-    return login_as(body, "admin")
-
-
-def login_as(body, role):
-    now = time.monotonic()
+def login(request: Request, body: dict):
+    remember = body.get("remember", True)
+    if type(remember) is not bool:
+        raise HTTPException(422, "Choose whether to stay logged in")
     with attempt_lock:
+        now = time.monotonic()
         while attempts and attempts[0] <= now - 60:
             attempts.popleft()
         if len(attempts) >= 12:
-            raise HTTPException(429, "Try again in one minute")
-        attempts.append(now)
-    password = body.get("password")
-    if not isinstance(password, str) or not verify_password(password, role):
-        raise HTTPException(401, "Invalid password")
+            raise HTTPException(429, "Too many login attempts. Try again in one minute.")
+        role = verify_credentials(body.get("username"), body.get("password"))
+        if role is None:
+            attempts.append(now)
+            raise HTTPException(401, "Incorrect username or password.")
+    age = REMEMBER_AGE if remember else SESSION_AGE
     response = JSONResponse({"ok": True})
-    response.set_cookie(COOKIE, new_session(role), max_age=MAX_AGE, httponly=True, samesite="strict",
-                        secure=os.getenv("WEB_SECURE_COOKIE", "true").lower() != "false")
+    response.set_cookie(COOKIE, new_session(request, role, age), max_age=age if remember else None,
+                        httponly=True, samesite="strict", secure=secure_cookie())
     return response
+
+
+def secure_cookie():
+    return os.getenv("WEB_SECURE_COOKIE", "true").lower() != "false"
 
 
 @app.post("/api/logout")
 def logout(request: Request):
     authenticate(request, mutation=True)
     response = JSONResponse({"ok": True})
-    response.delete_cookie(COOKIE)
+    response.delete_cookie(COOKIE, httponly=True, samesite="strict", secure=secure_cookie())
     return response
 
 
@@ -157,7 +152,8 @@ def status(request: Request):
             warnings[message] = max(fault["severity"], warnings.get(message, 0))
         if controller_missing:
             warnings.setdefault(FAULT_MESSAGES["controller_missing"], 2)
-        return {"csrf": csrf, "settings": select(config, USER_FIELDS), "property": config["property"],
+        return {"csrf": csrf, "administrator": request.state.role == "admin",
+                "settings": select(config, USER_FIELDS), "property": config["property"],
                 "limits": select(RANGES, ("lower", "upper")), "simulation": not live(),
                 "temperature": None if stale else sample["indoor"],
                 "heating": None if stale or sample["equipment"] == "Unknown" else sample["equipment"] == "Heating",

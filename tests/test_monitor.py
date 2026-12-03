@@ -15,7 +15,6 @@ from daikin.controller import Controller
 from daikin.database import backup, database, initialize, lock, put, settings
 from daikin.faults import CRITICAL, observe, queue, resolve
 from daikin.maintenance import restore
-from daikin.security import password_hash
 from daikin.simulator import Simulator
 from daikin.web import app
 
@@ -192,14 +191,12 @@ def test_notification_retry(monkeypatch):
 
 
 def test_auth_settings_and_command_lock(monkeypatch):
-    monkeypatch.setenv("WEB_PASSWORD_HASH", password_hash("fixture-password"))
-    monkeypatch.setenv("WEB_SECRET_KEY", "test-secret" * 5)
     with TestClient(app, base_url="https://testserver") as web:
         assert web.put("/api/settings", json={}).status_code == 401
         assert web.get("/api/status").status_code == 401
-        assert web.post("/login", json={"password": "fixture-password"}).status_code == 200
+        assert web.post("/login", json={"username": "jkaras", "password": "jkaras"}).status_code == 200
         result = web.get("/api/status").json()
-        assert "test-secret" not in str(result)
+        assert "session_secret" not in result
         assert result["simulation"] is True
         original = result["settings"]
         body = {"settings": {"enabled": True}, "expected": {"enabled": False}, "confirm_disable": False}

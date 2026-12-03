@@ -1,13 +1,14 @@
+import stat
 import time
 
 import pytest
 from fastapi.testclient import TestClient
 
-from daikin.config import ADVANCED_DEFAULTS
+from daikin.config import ADVANCED_DEFAULTS, data_dir
 from daikin.controller import Controller
 from daikin.database import database, get, initialize, put, settings
 from daikin.faults import CRITICAL, observe
-from daikin.security import COOKIE, password_hash
+from daikin.security import COOKIE, REMEMBER_AGE, SESSION_AGE
 from daikin.simulator import Simulator
 from daikin.web import app, attempts
 
@@ -16,9 +17,6 @@ from daikin.web import app, attempts
 def web(monkeypatch, tmp_path):
     monkeypatch.setenv("DAIKIN_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("DAIKIN_MODE", "simulation")
-    monkeypatch.setenv("WEB_PASSWORD_HASH", password_hash("test-household-password"))
-    monkeypatch.setenv("WEB_ADMIN_PASSWORD_HASH", password_hash("test-admin-password"))
-    monkeypatch.setenv("WEB_SECRET_KEY", "signing-key-fixture" * 3)
     monkeypatch.setenv("SMTP_ENABLED", "true")
     monkeypatch.setenv("SMTP_PASSWORD", "smtp-secret-fixture")
     attempts.clear()
@@ -28,9 +26,8 @@ def web(monkeypatch, tmp_path):
 
 
 def sign_in(web, admin=False):
-    route = "/admin/login" if admin else "/login"
-    password = "test-admin-password" if admin else "test-household-password"
-    assert web.post(route, json={"password": password}).status_code == 200
+    username = "admin" if admin else "jkaras"
+    assert web.post("/login", json={"username": username, "password": username}).status_code == 200
     route = "/api/admin/status" if admin else "/api/status"
     return {"X-CSRF-Token": web.get(route).json()["csrf"]}
 
@@ -40,10 +37,10 @@ def payload(values, baseline):
 
 
 def test_standard_permissions(web):
-    assert web.get("/admin", follow_redirects=False).headers["location"] == "/admin/login"
+    assert web.get("/admin", follow_redirects=False).headers["location"] == "/"
     assert web.get("/api/admin/status").status_code == 401
-    assert web.post("/admin/login", json={"password": "test-household-password"}).status_code == 401
-    assert web.post("/login", json={"password": "test-admin-password"}).status_code == 401
+    assert web.get("/admin/login").status_code == 404
+    assert web.post("/login", json={"username": "jkaras", "password": "admin"}).status_code == 401
     headers = sign_in(web)
     for route in ("/admin", "/api/admin/status", "/api/admin/events", "/api/events"):
         assert web.get(route).status_code == 403
@@ -52,6 +49,7 @@ def test_standard_permissions(web):
     assert web.put("/api/admin/settings", headers=headers, json={}).status_code == 403
     assert web.get("/static/admin.html").status_code == 404
     assert set(web.get("/api/status").json()["settings"]) == {"enabled", "lower", "upper"}
+    assert web.get("/api/status").json()["administrator"] is False
     malicious = payload({"lower": 50, "poll": 10}, {"lower": 49, "poll": 60})
     assert web.put("/api/settings", json=malicious, headers=headers).status_code == 403
     assert web.put("/api/settings", json=payload({"lower": 50}, {"lower": 49}), headers=headers).status_code == 200
@@ -62,6 +60,7 @@ def test_standard_permissions(web):
 def test_admin_access_and_csrf(web):
     headers = sign_in(web, admin=True)
     assert web.get("/admin").status_code == 200
+    assert web.get("/api/status").json()["administrator"] is True
     assert web.get("/api/admin/events").status_code == 200
     response = web.get("/api/admin/status")
     config = response.json()["settings"]
@@ -80,14 +79,11 @@ def test_admin_access_and_csrf(web):
     assert web.get("/api/admin/status").status_code == 401
 
 
-def test_signed_role_cannot_be_changed_and_password_rotation_revokes_session(web, monkeypatch):
+def test_signed_role_cannot_be_changed(web):
     sign_in(web)
     standard = web.cookies.get(COOKIE)
     web.cookies.clear()
     web.cookies.set(COOKIE, standard.replace(".user.", ".admin."))
-    assert web.get("/api/admin/status").status_code == 401
-    sign_in(web, admin=True)
-    monkeypatch.setenv("WEB_ADMIN_PASSWORD_HASH", password_hash("rotated-admin-password"))
     assert web.get("/api/admin/status").status_code == 401
 
 
@@ -131,3 +127,48 @@ def test_pausing_automatic_email_preserves_queue_and_allows_test_email(web, monk
     assert delivered == ["Daikin dashboard test email"]
     with database() as db:
         assert db.execute("SELECT sent FROM queue WHERE subject='Automatic notification'").fetchone()[0] is None
+
+
+@pytest.mark.parametrize("remember,age", [(True, REMEMBER_AGE), (False, SESSION_AGE)])
+def test_remember_cookie_and_server_expiration(web, monkeypatch, remember, age):
+    response = web.post("/login", json={"username": "jkaras", "password": "jkaras", "remember": remember})
+    cookie = response.headers["set-cookie"]
+    assert ("Max-Age=2592000" in cookie) is remember
+    assert all(flag in cookie for flag in ("HttpOnly", "Secure", "SameSite=strict"))
+    expiry = int(web.cookies.get(COOKIE).split(".")[0])
+    assert age - 2 <= expiry - time.time() <= age
+    monkeypatch.setattr("daikin.security.time.time", lambda: expiry)
+    assert web.get("/api/status").status_code == 401
+
+
+def test_failed_logins_are_rate_limited(web, monkeypatch):
+    clock = [10]
+    monkeypatch.setattr("daikin.web.time.monotonic", lambda: clock[0])
+    for _ in range(12):
+        failure = web.post("/login", json={"username": "unknown", "password": "unrecognized"})
+        assert failure.status_code == 401
+        assert failure.json()["detail"] == "Incorrect username or password."
+    credentials = {"username": "jkaras", "password": "jkaras"}
+    assert web.post("/login", json=credentials).status_code == 429
+    clock[0] += 61
+    assert web.post("/login", json=credentials).status_code == 200
+
+
+def test_remembered_session_survives_restart_with_private_key(monkeypatch, tmp_path):
+    monkeypatch.setenv("DAIKIN_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("DAIKIN_MODE", "simulation")
+    monkeypatch.setenv("WEB_SECRET_KEY", "old-signing-key" * 3)
+    monkeypatch.setenv("WEB_PASSWORD_HASH", "old-password-hash")
+    attempts.clear()
+    credentials = {"username": "admin", "password": "admin"}
+    with TestClient(app, base_url="https://testserver") as client:
+        assert client.post("/login", json=credentials).status_code == 200
+        session = client.cookies.get(COOKIE)
+    path = data_dir() / "web-session.key"
+    original_key = path.read_bytes()
+    assert len(original_key) == 32
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    with TestClient(app, base_url="https://testserver") as client:
+        client.cookies.set(COOKIE, session)
+        assert client.get("/api/admin/status").status_code == 200
+    assert path.read_bytes() == original_key

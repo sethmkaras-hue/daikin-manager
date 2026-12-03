@@ -94,6 +94,15 @@ async function refresh() {
     if (generation !== statusRequest) return;
     status = incoming;
     $("property").textContent = status.property;
+    if (status.administrator && !$("admin-navigation")) {
+      const link = document.createElement("a");
+      link.id = "admin-navigation";
+      link.href = "/admin";
+      link.textContent = "Administration";
+      document.querySelector(".navigation").append(link);
+    } else if (!status.administrator) {
+      $("admin-navigation")?.remove();
+    }
     $("simulation").hidden = !status.simulation;
     $("availability").hidden = true;
     if (page === "home") {
