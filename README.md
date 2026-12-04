@@ -24,14 +24,21 @@ Fault levels are Information for lifecycle and configuration events, Warning for
 
 ## Raspberry Pi installation
 
-Use a current Raspberry Pi OS with systemd, Python 3.11 or newer, working time synchronization and a persistent filesystem. From the project checkout:
+Use Raspberry Pi OS with systemd, Python 3.11 or newer, and working time synchronization. The checkout must be owned by the `admin` account and located at `/home/admin/daikin-manager`. For an existing release-based installation, follow the migration instructions below.
+
+As `admin`, for a new installation run:
 
 ```sh
 sudo apt-get update
-sudo apt-get install -y python3 python3-venv rsync
+sudo apt-get install -y git acl python3 python3-venv
+git clone https://github.com/sethmkaras-hue/daikin-manager.git /home/admin/daikin-manager
+cd /home/admin/daikin-manager
 sudo ./scripts/install.sh
-sudoedit /etc/daikin/monitor.env
+sudoedit /home/admin/daikin-manager/.env
+sudo systemctl restart daikin-controller daikin-health daikin-web
 ```
+
+The three services use the Python virtual environment at `/home/admin/daikin-manager/.venv` and read one configuration file at `/home/admin/daikin-manager/.env`. The installer protects that file with mode 0600. Systemd reads it before dropping privileges to the dedicated `daikin` account. The services see the checkout read-only and keep their persistent state in the existing data directory.
 
 Log in at the dashboard URL with `jkaras` / `jkaras` for household access or `admin` / `admin` for the Administration link. Both accounts use the same form. Remember Me stays checked by default and keeps the login for up to 30 days. Clear it for a browser-session cookie with an eight-hour server-side limit.
 
@@ -106,47 +113,66 @@ SQLite uses WAL, busy timeouts and transactions. Data lives in `/var/lib/daikin/
 For a manual backup substitute the selected mode directory and a new destination name:
 
 ```sh
-cd /opt/daikin/current
+cd /home/admin/daikin-manager
 sudo systemd-run --quiet --wait --collect --pipe -p User=daikin \
-  -p EnvironmentFile=/etc/daikin/monitor.env -p WorkingDirectory=/opt/daikin/current \
-  /opt/daikin/current/.venv/bin/python -m daikin.maintenance backup /var/lib/daikin/manual.sqlite
+  -p EnvironmentFile=/home/admin/daikin-manager/.env -p WorkingDirectory=/home/admin/daikin-manager \
+  /home/admin/daikin-manager/.venv/bin/python -m daikin.maintenance backup /var/lib/daikin/manual.sqlite
 ```
 
 To restore, stop all three services. Copy a known-good backup to `/var/lib/daikin/restore.sqlite` with owner `daikin:daikin` and mode 0600. Run the command above with `restore /var/lib/daikin/restore.sqlite` in place of the backup arguments. Restore validates integrity, saves a pre-restore copy and disarms automatic control. Start all units, verify the state and re-arm explicitly if needed. For a damaged disk, rebuild on fresh media, restore the protected environment file from secure storage, then restore the database from an off-device backup.
 
-### Upgrade or repair the login page
+### Migrate an existing installation
 
-From a checkout containing the updated source, take an online backup and install the release:
+Run these commands as the Pi's `admin` user. If the checkout already exists, skip the clone and make sure it has no local changes before pulling.
 
 ```sh
-sudo systemd-run --quiet --wait --collect --pipe -p User=daikin \
-  -p EnvironmentFile=/etc/daikin/monitor.env -p WorkingDirectory=/opt/daikin/current \
-  /opt/daikin/current/.venv/bin/python -m daikin.maintenance backup "/var/lib/daikin/pre-ui-upgrade-$(date +%Y%m%d-%H%M%S).sqlite"
-sudo ./scripts/install.sh
-sudo systemctl is-active daikin-controller daikin-health daikin-web
-sudo readlink -f /opt/daikin/current
-sudo systemctl show daikin-web.service -p WorkingDirectory -p ExecStart
+sudo apt-get update
+sudo apt-get install -y git acl python3 python3-venv
+git clone https://github.com/sethmkaras-hue/daikin-manager.git /home/admin/daikin-manager
+cd /home/admin/daikin-manager
+git status --short
+git pull --ff-only origin main
+sudo ./scripts/migrate.sh
+sudo systemctl status daikin-controller daikin-health daikin-web --no-pager
+sudo systemctl show daikin-controller daikin-health daikin-web -p WorkingDirectory -p ExecStart -p EnvironmentFiles
 ```
 
-The upgrade automatically enables both built-in accounts and creates a private session signing key in the active data directory (`/var/lib/daikin/{simulation,live}/web-session.key` by default). Keep that file private. Subsequent installations reuse it. Existing sessions require a new login. The installer checks the HTML and assets before activating the release and verifies that the running service actually returns the new login page after restarting. The installer leaves the environment file intact for rollback. The new version ignores the legacy `WEB_PASSWORD_HASH`, `WEB_ADMIN_PASSWORD_HASH`, and `WEB_SECRET_KEY` values, so no authentication edits are needed. Device credentials, SMTP settings, and the external heartbeat URL still come from the environment file.
+Migration copies the active `/etc/daikin/monitor.env` to the repository's `.env`. An existing `.env` with different contents stops the migration so credentials cannot be overwritten. The active database, temperature history, operational settings, session key, and credentials stay in place. The script verifies all three services and prints a root-only backup directory under `/var/backups/daikin-manager`.
 
-The installer preserves the existing database and retains the previous release link. Retry defaults and email delivery match the previous release. New preferences are stored separately from the existing settings so the previous release can still read its configuration.
+Open the dashboard and verify that recent temperatures, protection status, and configured thresholds match what you saw before migration. The script leaves the old checkout under `/opt/daikin` and its environment file intact, including after successful verification. If activation fails, it attempts to restore the previous service definitions and restart the previous installation.
 
-To roll back, stop the units, verify compatibility of the database with the previous release, restore the pre-upgrade backup if needed, then move the `current` link back to the previous release and reinstall its unit files:
+### Update from Git
 
 ```sh
-sudo systemctl stop daikin-{controller,health,web}.service
-sudo ln -sfn "$(readlink -f /opt/daikin/previous)" /opt/daikin/current
-sudo install -m 0644 /opt/daikin/current/systemd/*.service /etc/systemd/system/
+cd /home/admin/daikin-manager
+sudo ./scripts/update.sh
+```
+
+The update requires a clean `main` checkout and accepts only fast-forward changes from `origin/main`. Git and dependency installation run as `admin`. The script backs up the old commit as a Git bundle, the virtual environment, the configuration and unit files, and a consistent SQLite snapshot. It stops the services for checkout and database changes, updates dependencies, runs database initialization or migrations, and restarts the services. It checks that the running web service serves the new login page and that the controller and health services have reported fresh heartbeats. The check can pass while the thermostat is temporarily offline.
+
+If an update fails after the fast-forward, the script attempts to restart the previous commit with the saved environment and units. It leaves the database in place. If a future schema migration makes it unreadable by the older code, use the database restore procedure above with the saved SQLite copy. Restoring a database disarms automatic protection, so verify the thermostat and settings before re-arming.
+
+To roll back a migration manually, set `backup` to the migration backup directory printed by the script. All three service units must come from that backup:
+
+```sh
+backup=/var/backups/daikin-manager/migration-REPLACE-WITH-PRINTED-DIRECTORY
+sudo systemctl stop daikin-controller daikin-health daikin-web
+sudo install -m 0644 -t /etc/systemd/system \
+  "$backup/units/daikin-controller.service" \
+  "$backup/units/daikin-health.service" \
+  "$backup/units/daikin-web.service"
 sudo systemctl daemon-reload
-sudo systemctl start daikin-{controller,health,web}.service
+sudo systemctl start daikin-controller daikin-health daikin-web
+sudo systemctl status daikin-controller daikin-health daikin-web --no-pager
 ```
+
+For manual Git-update recovery, use the printed update backup. With the services stopped and a clean checkout, run `git reset --keep "$(sudo cat "$backup/commit")"` as `admin`. Move the failed `.venv` aside, then run `sudo cp -a "$backup/venv" /home/admin/daikin-manager/.venv`. Restore the unit files and restart as shown above for migration rollback. The backup's `.env` is available if configuration recovery is necessary.
 
 ## Skyport assumptions and troubleshooting
 
 The uploaded source used `POST /v1/token` with `email`, `integratorToken` and `x-api-key`. It read an `accessToken` and supplied it as a Bearer token alongside the API key. Device discovery used groups containing `devices[].id`. Details came from `GET /v1/devices/{id}`, and `PUT /v1/devices/{id}/msp` supplied `mode`, `heatSetpoint` and `coolSetpoint`. The source defined modes 0 through 4 and equipment codes 1 through 5. It did not demonstrate the equipment JSON field’s exact shape, a thermostat measurement timestamp, or a documented maximum cloud propagation delay. The application treats unrecognized equipment values as unknown and uses successful retrieval time for freshness. It cannot independently detect a cached reading returned as fresh by the API.
 
-If the login page still shows only a password field, run the upgrade from the corrected checkout. Pulling source alone does not update the systemd release under `/opt/daikin/current`. Check that the dashboard URL or reverse proxy points to this Pi and the configured `WEB_PORT`. Both form fields are rendered by the web service, and login works with JavaScript disabled.
+If the login page still shows only a password field, check the running unit’s working directory and reload using the migration or update procedure above. Check that the dashboard URL or reverse proxy points to this Pi and the configured `WEB_PORT`. Both form fields are rendered by the web service, and login works with JavaScript disabled.
 
 If readings fail, check journal entries for authentication, rate-limit, communication or unexpected response faults. Check system time, DNS and connectivity. If mode verification fails, inspect the physical thermostat before retrying. For mail failures check Google app-password policy and outbound TCP 587. If the dashboard is blank or unreachable, check web service status, Tailscale Serve and the cookie/proxy configuration. If the database is unavailable, check disk space and recover a backup before arming.
 

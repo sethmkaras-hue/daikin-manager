@@ -5,3 +5,8 @@
 __pycache__/
 .pytest_cache/
 *.sqlite*
+*.db
+*.db-*
+*.pem
+*.key
+credentials/
